@@ -12,6 +12,164 @@ export interface BlogPost {
 
 export const blogPosts: BlogPost[] = [
   {
+    slug: "evasion-edr-amsi-direct-syscalls-unhooking-2026",
+    title: "Evasión de EDR y AMSI en 2026: Direct Syscalls, Unhooking y Evasión de Telemetría",
+    seoTitle: "Evasión de EDR y AMSI en 2026: Direct Syscalls y Unhooking",
+    seoDescription: "Aprende las técnicas avanzadas de evasión de EDR y AMSI: direct syscalls, unhooking de ntdll y call stack spoofing para ejercicios de Red Team en 2026.",
+    category: "Ciberseguridad Ofensiva",
+    excerpt: "Los EDR modernos ya no dependen de firmas estáticas. Analizamos cómo los operadores de Red Team sortean hooks en user-mode, manipulan el call stack y neutralizan AMSI y ETW para evaluar la resiliencia en memoria.",
+    image: "/images/blog/pentesting-owasp.jpg",
+    date: "2026-11-26",
+    content: `## De la detección por firmas a la telemetría en tiempo real: El campo de batalla del endpoint
+
+Durante años, las defensas corporativas dependieron de soluciones antivirus basadas en firmas estáticas de archivos. En el panorama actual de 2026, los **Endpoint Detection and Response (EDR)** avanzados y el marco **AMSI (Antimalware Scan Interface)** han transformado las reglas del juego. Ya no basta con ofuscar una cadena o alterar el hash de un binario; la monitorización moderna ocurre en tiempo real y sobre la memoria volátil de los procesos.
+
+Los ejercicios de Red Teaming no buscan evadir controles por capricho, sino auditar la resiliencia real de una compañía frente a amenazas persistentes avanzadas (APT). Si un operador ofensivo puede ejecutar cargas útiles sin activar alertas en el SIEM/XDR corporativo, los adversarios reales también lo harán. Comprender cómo un EDR intercepta APIs de bajo nivel —y cómo evaluar su robustez— es indispensable tanto para ingenieros ofensivos como para equipos de [pentesting web y de infraestructura](/blog/guia-pentesting-web-owasp-top-10-2026).
+
+## Anatomía del Hooking en User-Mode: Cómo los EDR interceptan APIs
+
+Para entender la evasión, primero debemos analizar el modelo de intercepción. La inmensa mayoría de las soluciones de EDR combinan dos planos de visibilidad: un controlador en modo kernel (Ring 0) y bibliotecas dinámicas (DLLs de telemetría) inyectadas en el espacio de usuario (Ring 3) de cada nuevo proceso creado en Windows.
+
+### El papel crítico de ntdll.dll y los trampolines inline (JMP Hooks)
+
+Cuando una aplicación solicita operaciones sensibles —como reservar memoria ejecutable (\`VirtualAlloc\`), escribir en otro proceso (\`WriteProcessMemory\`) o crear un hilo (\`CreateRemoteThread\`)—, las llamadas de \`kernel32.dll\` derivan en funciones nativas de \`ntdll.dll\` (\`NtAllocateVirtualMemory\`, \`NtWriteVirtualMemory\` o \`NtCreateThreadEx\`).
+
+Estas funciones son stubs que preparan los registros de la CPU y ejecutan la instrucción \`syscall\` hacia el kernel. Para interceptar estas llamadas antes de que alcancen Ring 0, el EDR modifica los primeros bytes de las funciones de \`ntdll.dll\` en la memoria del proceso, insertando un **inline hook** o trampolín:
+
+\`\`\`assembly
+; Stub original en ntdll.dll
+mov r10, rcx
+mov eax, 18h        ; SSN de NtAllocateVirtualMemory
+syscall
+ret
+
+; Stub hookeado por el agente EDR
+jmp 0x7FFF54101A20  ; Salto incondicional a la DLL del EDR
+nop
+nop
+\`\`\`
+
+El flujo de control se desvía forzosamente hacia la DLL del EDR, que inspecciona parámetros y permisos antes de permitir o bloquear la ejecución.
+
+### AMSI y la inspección en tiempo de ejecución
+
+Paralelamente, **AMSI** actúa como estándar para permitir que los motores de seguridad analicen scripts y código en memoria antes de su compilación y ejecución. Entornos como PowerShell o el CLR de .NET pasan búferes de texto plano a la función \`AmsiScanBuffer\` antes de interpretar cualquier instrucción.
+
+## Técnicas ofensivas: Unhooking y Syscalls Dinámicas
+
+Frente a la intercepción en Ring 3, los operadores de Red Team han perfeccionado técnicas que restauran la integridad de las llamadas o evitan el código interceptado.
+
+### 1. Unhooking de ntdll.dll (Restauración de memoria limpia)
+
+Dado que las bibliotecas inyectadas modifican exclusivamente la copia en memoria de \`ntdll.dll\`, una técnica clásica consiste en leer los bytes de la sección \`.text\` directamente desde el archivo original en disco (\`C:\\Windows\\System32\\ntdll.dll\`) o desde la sección proyectada \`\\KnownDlls\\ntdll.dll\`, sobrescribiendo la sección modificada en memoria para restaurar los opcodes de fábrica.
+
+### 2. Hell's Gate, Halo's Gate y TartarusGate
+
+Cuando el EDR audita modificaciones sobre los permisos de memoria de \`ntdll.dll\`, el unhooking masivo genera alertas. Aquí intervienen las técnicas de **System Calls directas e indirectas**:
+
+- **Hell's Gate:** Extrae el System Service Number (SSN) parseando la tabla de exportaciones de \`ntdll.dll\` en memoria para localizar el opcode \`mov eax, <SSN>\`. Si la función ya contiene un hook (\`jmp\`), falla.
+- **Halo's Gate:** Inspecciona funciones adyacentes (\`+32\` o \`-32\` bytes). Dado que los SSN en Windows son secuenciales en cada versión del kernel, si una función vecina no está hookeada, calcula el SSN por desplazamiento.
+- **TartarusGate:** Variante capaz de resolver SSNs incluso cuando los hooks están colocados en posiciones internas del stub.
+
+### 3. De Direct Syscalls a Indirect Syscalls
+
+Ejecutar la instrucción \`syscall\` directamente desde la memoria privada del binario (Direct Syscall) es hoy una bandera roja para los EDR modernos, ya que el puntero de instrucción (RIP) queda fuera del rango de memoria respaldado por \`ntdll.dll\`.
+
+Las **Indirect Syscalls** resuelven esto: configuran los registros en el implante, pero saltan mediante un \`jmp\` a un gadget legítimo \`syscall; ret\` dentro del espacio de \`ntdll.dll\`. De este modo, la transición al kernel parece haberse originado desde el subsistema nativo de Windows.
+
+## Implementación práctica: Resolución de SSN e Indirect Syscalls
+
+El siguiente código en C ilustra el principio de resolución dinámica de SSN e invocación indirecta:
+
+\`\`\`c
+#include <windows.h>
+#include <stdio.h>
+
+typedef struct _SYSCALL_INFO {
+    DWORD dwSSN;
+    PVOID pSyscallRet;
+} SYSCALL_INFO, *PSYSCALL_INFO;
+
+BOOL ResolveSyscall(PVOID pFunc, PSYSCALL_INFO pSyscall) {
+    BYTE* p = (BYTE*)pFunc;
+
+    // Verificar stub no hookeado: mov r10, rcx; mov eax, <SSN>
+    if (p[0] == 0x4C && p[1] == 0x8B && p[2] == 0xD1 && p[3] == 0xB8) {
+        pSyscall->dwSSN = *(DWORD*)(p + 4);
+        pSyscall->pSyscallRet = (PVOID)(p + 0x12); // Puntero a 'syscall; ret'
+        return TRUE;
+    }
+
+    // Si está hookeado (0xE9), buscar en la función vecina (+32 bytes)
+    BYTE* pNeighbor = p + 32;
+    if (pNeighbor[0] == 0x4C && pNeighbor[1] == 0x8B && pNeighbor[3] == 0xB8) {
+        pSyscall->dwSSN = (*(DWORD*)(pNeighbor + 4)) - 1;
+        pSyscall->pSyscallRet = (PVOID)(pNeighbor + 0x12);
+        return TRUE;
+    }
+    return FALSE;
+}
+\`\`\`
+
+### Parcheo de AMSI mediante Hardware Breakpoints
+
+Frente al parcheo tradicional de bytes con \`VirtualProtect\` (que genera alertas inmediatas por permisos \`PAGE_EXECUTE_READWRITE\`), los operadores avanzados utilizan **Hardware Breakpoints (HWBP)** en los registros \`DR0-DR3\` de la CPU mediante manejadores de excepciones (VEH), interceptando \`AmsiScanBuffer\` sin modificar los permisos de memoria de la página.
+
+\`\`\`powershell
+# Bypass en memoria de AMSI mediante amsiInitFailed en auditorías locales
+$AmsiUtils = [Ref].Assembly.GetType('System.Management.Automation.AmsiUtils')
+$Field = $AmsiUtils.GetField('amsiInitFailed', [Reflection.BindingFlags]'NonPublic,Static')
+$Field.SetValue($null, $true)
+Write-Output "[+] AMSI neutralizado para la sesión interactiva."
+\`\`\`
+
+## El nuevo frente de batalla: Call Stack Spoofing y ETW-TI
+
+Los EDR inspeccionan la pila de llamadas (**Call Stack**) mediante telemetría del kernel como **ETW-TI (Event Tracing for Windows Threat Intelligence)**.
+
+Si una \`syscall\` legítima regresa a una dirección de memoria anónima (sin respaldo de archivo PE en disco), el motor clasifica la acción como sospechosa. Para contrarrestar esto, el Red Team recurre al **Call Stack Spoofing**, reescribiendo los frames de retorno en la pila del hilo para simular cadenas de ejecución legítimas (\`BaseThreadInitThunk -> RtlUserThreadStart\`). Mantener esta compartimentación es fundamental para la [seguridad operacional en auditorías y operaciones avanzadas](/blog/opsec-seguridad-operacional-empresas-directivos).
+
+## Detección y Threat Hunting: La respuesta del Blue Team
+
+La defensa no se basa en crear firmas ad-hoc, sino en monitorizar anomalías estructurales y aplicar una [arquitectura Zero Trust corporativa](/blog/arquitectura-zero-trust-implementacion-empresas) junto con un [hardening exhaustivo de servidores](/blog/hardening-servidores-linux-cloud-checklist-seguridad).
+
+### Regla Sigma para detectar memoria anómala no respaldada
+
+\`\`\`yaml
+title: Hilo Remoto o Inyección en Memoria No Respaldada
+id: 8f5b3c41-11d2-43e9-a541-e9401bf890ab
+status: experimental
+description: Detecta accesos a procesos y creación de hilos con llamadas procedentes de memoria sin respaldo.
+logsource:
+    category: process_access
+    product: windows
+detection:
+    selection:
+        TargetImage|endswith:
+            - '\\explorer.exe'
+            - '\\svchost.exe'
+        GrantedAccess: '0x1FFFFF'
+        CallTrace|contains:
+            - 'UNKNOWN'
+    condition: selection
+falsepositives:
+    - Depuradores legítimos y herramientas de perfilado
+level: high
+\`\`\`
+
+Si se detectan anomalías de este tipo, el equipo de defensa debe activar de inmediato el [protocolo de respuesta a incidentes en sus primeras 24 horas](/blog/plan-respuesta-incidentes-primeras-24-horas), asegurando volcados de memoria antes de reiniciar cualquier activo.
+
+## Checklist de resiliencia de endpoints para 2026
+
+- **Windows Defender Application Control (WDAC):** Implementar listas blancas estrictas en modo Kernel y User-Mode.
+- **Habilitar Arbitrary Code Guard (ACG):** Forzar la política \`W^X\` para impedir que los procesos escriban sobre páginas de código ejecutable.
+- **Virtualization-Based Security (VBS) y HVCI:** Proteger la integridad del código del kernel contra manipulaciones de controladores.
+- **Consumo activo de telemetría ETW-TI:** Correlacionar eventos de llamadas al sistema con pilas de llamadas anómalas en el SIEM.
+- **Simulaciones periódicas de Purple Teaming:** Validar continuamente la capacidad del SOC frente a técnicas de syscalls indirectas y suplantación de pila.
+
+La seguridad en memoria exige anticipación continua: auditar estas técnicas es el único camino para garantizar una defensa resistente ante adversarios reales.`
+  },
+  {
     slug: "guia-pentesting-web-owasp-top-10-2026",
     title: "Guía de Pentesting Web 2026: Cómo identificar y mitigar el OWASP Top 10",
     seoTitle: "Guía de Pentesting Web 2026 | Mitigación del OWASP Top 10",
