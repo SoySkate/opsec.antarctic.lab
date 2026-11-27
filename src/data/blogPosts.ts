@@ -12,6 +12,171 @@ export interface BlogPost {
 
 export const blogPosts: BlogPost[] = [
   {
+    slug: "bypass-mfa-evilginx3-aitm-session-hijacking-2026",
+    title: "Bypass de MFA y Evilginx 3 en 2026: Ataques AiTM, Robo de Cookies de Sesión y Defensas Phishing-Resistant",
+    seoTitle: "Bypass de MFA con Evilginx 3: Ataques AiTM y Defensas 2026",
+    seoDescription: "Descubre cómo los ataques AiTM y Evilginx 3 vulneran el MFA tradicional, extraen tokens de sesión y cómo implementar defensas FIDO2 y CAE en 2026.",
+    category: "Ciberseguridad Ofensiva",
+    excerpt: "El phishing moderno no busca descifrar contraseñas sino secuestrar sesiones activas. Analizamos la arquitectura de Evilginx 3, la interceptación de tokens ESTSAUTH y la transición obligatoria a autenticación FIDO2 phishing-resistant.",
+    image: "/images/blog/zero-trust.jpg",
+    date: "2026-11-27",
+    content: `## De la captura estática de credenciales al secuestro de sesión en tiempo real
+
+Durante más de una década, la autenticación multifactor (MFA) fue promocionada como la panacea contra las brechas de seguridad. Implementar un código de seis dígitos vía SMS o una aplicación TOTP como Microsoft Authenticator o Google Authenticator reducía drásticamente los ataques de fuerza bruta y reutilización de contraseñas. Sin embargo, en el panorama ofensivo de 2026, el vector predominante ya no es el volcado de credenciales en reposo, sino los ataques **Adversary-in-the-Middle (AiTM)**.
+
+Los atacantes avanzados y los operadores de Red Team ya no intentan adivinar ni forzar el segundo factor. En su lugar, interponen un proxy inverso transparente entre el usuario y el Proveedor de Identidad (IdP legítimo, como Microsoft Entra ID, Okta o Google Workspace). Cuando la víctima completa el flujo de autenticación legítimo —incluyendo contraseña, biometría o verificación push—, el proxy captura las cookies y tokens de sesión resultantes. Con esos artefactos en mano, el atacante clona la sesión sin necesidad de conocer la contraseña ni interactuar jamás con el MFA.
+
+Esta evolución técnica exige replantear las defensas perimetrales y adoptar arquitecturas [Zero Trust avanzadas](/blog/arquitectura-zero-trust-implementacion-empresas) con autenticación verdaderamente resistente al phishing (*phishing-resistant*).
+
+## Arquitectura de Evilginx 3: El estándar de facto en proxies inversos AiTM
+
+Herramientas de código abierto como **Evilginx 3** (y sus bifurcaciones comerciales personalizadas) han industrializado los ataques AiTM. A diferencia de las páginas de phishing clonadas que alojan HTML estático, Evilginx actúa como un proxy inverso dinámico con capacidades de manipulación de tráfico en la capa de aplicación.
+
+### 1. Phishlets y mapeo de dominios
+
+El núcleo operativo de Evilginx reside en los *phishlets*: archivos de configuración en formato YAML que definen la lógica de intercepción para un servicio específico. Un phishlet define:
+
+- **Dominios proxy y subdominios:** Mapea subdominios del atacante a los hosts originales del IdP (por ejemplo, \`login.microsoftonline.com\` se traduce en \`login.login-company-verify.com\`).
+- **Subfiltros de contenido (Subfilters):** Reescribe en tiempo real cualquier mención del dominio legítimo dentro de las respuestas HTML, JavaScript y JSON para que el navegador de la víctima permanezca dentro del dominio controlado por el proxy.
+- **Reglas de extracción de credenciales:** Identifica variables POST y parámetros de formulario donde viajan el nombre de usuario y la contraseña.
+- **Reglas de captura de cookies de autenticación:** Señala las cookies críticas de sesión que el IdP emite tras completar el apretón de manos MFA.
+
+\`\`\`yaml
+# Fragmento ilustrativo de configuración de phishlet para Microsoft Entra ID
+name: 'entra-id-session'
+author: '@redteam_operator'
+min_ver: '3.3.0'
+proxy_hosts:
+  - {phish_sub: 'login', orig_sub: 'login', domain: 'microsoftonline.com', session: true, is_landing: true}
+  - {phish_sub: 'mysignins', orig_sub: 'mysignins', domain: 'microsoft.com', session: false, is_landing: false}
+auth_tokens:
+  - domain: '.login.microsoftonline.com'
+    keys: ['ESTSAUTH', 'ESTSAUTHPERSISTENT', 'ESTSAUTHLIGHT', 'SignInStateCookie']
+  - domain: '.microsoftonline.com'
+    keys: ['ESTSAUTH', 'ESTSAUTHPERSISTENT']
+auth_urls:
+  - '/kmsi'
+  - '/landing'
+\`\`\`
+
+### 2. Terminación TLS y certificados automatizados
+
+Para que el navegador no arroje advertencias de certificado, Evilginx integra un cliente ACME compatible con Let's Encrypt. Cuando el operador registra un dominio señuelo (aprovechando técnicas de typosquatting o dominios categorizados como legítimos), Evilginx emite certificados TLS válidos sobre la marcha para cada subdominio mapeado. La víctima observa el candado HTTPS y un certificado criptográficamente intachable, inutilizando las advertencias básicas de [ingeniería social y spear phishing](/blog/ingenieria-social-spear-phishing-ia-prevencion).
+
+## El ciclo de vida del ataque AiTM paso a paso
+
+Comprender el apretón de manos entre la víctima, el proxy AiTM y el IdP es fundamental para diseñar detecciones efectivas:
+
+1. **Atracción del objetivo:** El usuario recibe un enlace dirigido (por correo, Teams o SMS) que apunta al dominio del proxy inverso con un identificador único (\`lure\`).
+2. **Negociación inicial:** Al entrar, Evilginx verifica que la petición no provenga de un escáner de seguridad (inspeccionando User-Agent, rangos IP de sandboxes y TLS fingerprints). Si es un bot, lo redirige a un sitio legítimo.
+3. **Proxying dinámico:** El navegador del usuario solicita el flujo de login. Evilginx retransmite la petición a \`login.microsoftonline.com\`, recibe la página legítima, reescribe los enlaces dinámicos y la devuelve al usuario.
+4. **Interacción MFA:** La víctima introduce sus credenciales y completa el reto de segundo factor (notificación push, SMS o TOTP de seis dígitos). Como el tráfico viaja al IdP real, Microsoft o Okta validan la solicitud sin detectar anomalías en el contenido del reto.
+5. **Captura del premio mayor:** El IdP emite cabeceras \`Set-Cookie\` con las credenciales de sesión persistente (como \`ESTSAUTH\` y \`ESTSAUTHPERSISTENT\`). Evilginx intercepta los encabezados HTTP, guarda las cookies en su base de datos local y redirige a la víctima a la intranet corporativa original para no despertar sospechas.
+
+## Post-Explotación: Replay de tokens y omisión de políticas de dispositivo
+
+Una vez capturada la cookie de sesión, el operador ofensivo no necesita instalar malware ni ejecutar [técnicas de evasión de EDR en el endpoint](/blog/evasion-edr-amsi-direct-syscalls-unhooking-2026). Basta con importar el contenedor de cookies en un navegador o utilizarlas mediante scripts para consultar directamente las APIs corporativas.
+
+El siguiente script en Python demuestra cómo un operador o analista de seguridad valida la persistencia de una cookie \`ESTSAUTH\` capturada frente a la API de Microsoft Graph:
+
+\`\`\`python
+import requests
+
+def verify_hijacked_session(estsauth_cookie, estsauth_persistent):
+    session = requests.Session()
+    session.headers.update({
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+    })
+    
+    # Inyectar cookies de sesión secuestradas
+    session.cookies.set('ESTSAUTH', estsauth_cookie, domain='.login.microsoftonline.com')
+    session.cookies.set('ESTSAUTHPERSISTENT', estsauth_persistent, domain='.login.microsoftonline.com')
+    
+    # Intentar obtener acceso al portal de administración o Graph
+    portal_url = 'https://mysignins.microsoft.com/api/devices'
+    resp = session.get(portal_url, allow_redirects=False)
+    
+    if resp.status_code == 200:
+        print("[+] Sesión válida. Extracción de información de dispositivos registrados:")
+        print(resp.json())
+        return True
+    elif resp.status_code in [302, 301]:
+        print(f"[-] Redirección recibida ({resp.headers.get('Location')}). Posible expiración de sesión o desafío de Acceso Condicional.")
+        return False
+    else:
+        print(f"[-] Fallo en autenticación con status {resp.status_code}")
+        return False
+\`\`\`
+
+### El problema de la falta de device binding
+
+Las cookies de sesión HTTP tradicionales no están vinculadas criptográficamente al hardware ni al Sistema Operativo donde se originaron. Si el IdP no exige explícitamente cumplimiento de dispositivo administrado (Compliant Device) o acceso condicional basado en certificados mTLS, la sesión secuestrada puede reproducirse desde cualquier dirección IP en el mundo. Para mitigar esta huella en auditorías avanzadas, los equipos de Red Team aplican estrictas prácticas de [seguridad operacional y compartimentación de infraestructura](/blog/opsec-seguridad-operacional-empresas-directivos).
+
+## Detección en el SOC: Threat Hunting contra tráfico AiTM
+
+Aunque el atacante controle el proxy, deja huellas tanto en el cliente como en el IdP.
+
+### 1. Detección de viajes imposibles y cambios bruscos de IP/ASN
+
+Si la víctima se autentica desde una IP residencial en Madrid, pero 40 segundos después la misma cookie \`ESTSAUTH\` emite consultas a la API de Graph desde un VPS de DigitalOcean o Hetzner en Frankfurt, estamos ante un incidente crítico de secuestro de token.
+
+Consulta KQL para **Microsoft Sentinel** que correlaciona inicios de sesión con actividad anómala de tokens:
+
+\`\`\`kusto
+// Búsqueda de discrepancia de IP entre autenticación interactiva y uso de Refresh Token
+let TimeRange = 24h;
+SigninLogs
+| where TimeGenerated >= ago(TimeRange)
+| where ResultType == 0 // Login exitoso
+| project LoginTime = TimeGenerated, UserPrincipalName, LoginIP = IPAddress, LoginLocation = Location, AppDisplayName, CorrelationId
+| join kind=inner (
+    AADUserRiskEvents
+    | where TimeGenerated >= ago(TimeRange)
+    | where RiskEventType in ("unfamiliarFeatures", "anomalousToken", "tokenIssuerAnomaly")
+    | project RiskTime = TimeGenerated, UserPrincipalName, RiskIP = IPAddress, RiskEventType, RiskLevelAdditionalInfo
+) on UserPrincipalName
+| where LoginIP != RiskIP
+| project RiskTime, UserPrincipalName, LoginIP, RiskIP, RiskEventType, AppDisplayName
+\`\`\`
+
+### 2. Discrepancias en cabeceras X-Forwarded-For y JA4 TLS Fingerprints
+
+Los proxies AiTM deben modificar o reenviar cabeceras HTTP. Si el proxy no enmascara perfectamente su huella TLS en la conexión hacia el IdP, el perfil JA4/JA3 diferirá del perfil esperado de un navegador Chrome/Edge estándar.
+
+## La única solución definitiva: FIDO2 / Passkeys y Continuous Access Evaluation
+
+Los métodos de autenticación basados en secretos compartidos (contraseñas, SMS, códigos TOTP e incluso notificaciones push con coincidencia de números) son vulnerables por diseño frente a proxies AiTM. La respuesta definitiva de la industria en 2026 descansa en dos pilares tecnológicos:
+
+### 1. FIDO2 / WebAuthn: Criptografía asimétrica y Origin Binding
+
+Las llaves de seguridad físicas (YubiKey, Nitrokey) y las **Passkeys** de plataforma (Windows Hello, Apple Touch ID) implementan el estándar **WebAuthn/FIDO2**.
+
+¿Por qué FIDO2 es inmune a Evilginx? Por el principio de **Origin Binding**:
+- Cuando el navegador solicita la firma criptográfica al autenticador hardware, el navegador inyecta el origen exacto que figura en la barra de direcciones (por ejemplo, \`https://login.login-company-verify.com\`).
+- El autenticador genera una firma utilizando la clave privada que solo corresponde a ese origen específico.
+- Cuando el proxy AiTM reenvía esa firma al IdP legítimo (\`https://login.microsoftonline.com\`), el servidor verifica la firma contra la clave pública registrada para \`login.microsoftonline.com\`.
+- **La verificación criptográfica falla inmediatamente**: el origen firmado por el hardware no coincide con el dominio del IdP. El ataque queda neutralizado sin importar qué tan convincente haya sido el phishlet.
+
+### 2. Continuous Access Evaluation (CAE) y Device Bound Session Credentials (DBSC)
+
+Para neutralizar el robo de tokens post-autenticación, los consorcios de navegadores e IdPs están desplegando **DBSC (Device Bound Session Credentials)**:
+- Las cookies de sesión se vinculan a una clave privada generada dentro del chip TPM (Trusted Platform Module) del dispositivo de la víctima.
+- Para cada petición sensible, el navegador firma un desafío criptográfico.
+- Si un atacante roba la cookie con Evilginx, no podrá utilizarla en su propia máquina porque carece de la clave privada alojada en el TPM de la víctima.
+
+## Checklist de defensa contra ataques AiTM para 2026
+
+Implementa este plan de acción prioritario en la política de identidad de tu organización:
+
+- [ ] **Desplegar MFA Phishing-Resistant obligatorio:** Reemplazar progresivamente SMS y TOTP por llaves FIDO2 o Passkeys gestionadas en todas las cuentas privilegiadas y usuarios con acceso a datos sensibles.
+- [ ] **Políticas de Acceso Condicional estrictas:** Exigir que los inicios de sesión provengan exclusivamente de dispositivos híbridos o unidos a Microsoft Entra ID (Compliant / Hybrid Joined).
+- [ ] **Habilitar Continuous Access Evaluation (CAE):** Configurar la revocación de tokens en tiempo casi real ante cambios de ubicación de red o alertas de riesgo del usuario.
+- [ ] **Bloquear flujos de autenticación desde proxies conocidos y ASNs de hosting:** Restringir el acceso si las conexiones proceden de centros de datos (DigitalOcean, AWS, OVH, Linode) donde típicamente se alojan los servidores AiTM.
+- [ ] **Inspección de dominios recién registrados (NRDs):** Configurar filtros en la pasarela de correo seguro (SEG) y DNS defensivo para bloquear o poner en cuarentena correos con enlaces a dominios con menos de 30 días de antigüedad.
+- [ ] **Simulaciones de Red Teaming realistas:** Probar la postura defensiva ejecutando campañas controladas con herramientas AiTM para medir la tasa de resistencia y validar la telemetría del SOC.`
+  },
+  {
     slug: "evasion-edr-amsi-direct-syscalls-unhooking-2026",
     title: "Evasión de EDR y AMSI en 2026: Direct Syscalls, Unhooking y Evasión de Telemetría",
     seoTitle: "Evasión de EDR y AMSI en 2026: Direct Syscalls y Unhooking",
