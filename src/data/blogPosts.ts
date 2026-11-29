@@ -12,6 +12,146 @@ export interface BlogPost {
 
 export const blogPosts: BlogPost[] = [
   {
+    slug: "active-directory-hibrido-kerberoasting-shadow-credentials-entra-id-2026",
+    title: "Ataques en Active Directory Híbrido y Entra ID en 2026: Kerberoasting Avanzado, Shadow Credentials y Abuso de Tokens PRT",
+    seoTitle: "Active Directory y Entra ID: Kerberoasting y PRT 2026",
+    seoDescription: "Guía técnica de ataques en Active Directory híbrido y Entra ID en 2026: Kerberoasting moderno, abuso de Shadow Credentials y persistencia con tokens PRT.",
+    category: "Ciberseguridad Ofensiva",
+    excerpt: "La convergencia entre Active Directory local y Microsoft Entra ID amplía la superficie de ataque corporativa. Analizamos la explotación de Kerberoasting moderno, Shadow Credentials (msDS-KeyCredentialLink) y el abuso de Primary Refresh Tokens (PRT) en 2026 junto a sus defensas.",
+    image: "/images/blog/pentesting-owasp.jpg",
+    date: "2026-11-29",
+    content: `## La paradoja de la identidad híbrida en 2026: de Active Directory a Entra ID
+
+Durante décadas, Active Directory Domain Services (AD DS) ha constituido la piedra angular de autenticación y autorización en el entorno corporativo. Con la adopción masiva de la nube, la inmensa mayoría de las organizaciones no eliminaron su Directorio Activo on-premise, sino que lo sincronizaron con Microsoft Entra ID (antiguo Azure AD) a través de herramientas como Entra Connect Sync o Cloud Sync.
+
+Esta arquitectura híbrida genera una superficie de exposición bidireccional crítica: el compromiso de un controlador de dominio local o de una cuenta de servicio mal configurada abre la puerta al control absoluto del tenant cloud, y viceversa. En las operaciones de Red Teaming en 2026, los atacantes ya no buscan únicamente vulnerabilidades de ejecución remota de código en servicios perimetrales; el objetivo primario es el **plano de control de la identidad**.
+
+Mientras que los controles tradicionales de endpoint han evolucionado para contrarrestar técnicas de [evasión de EDR y AMSI](/blog/evasion-edr-amsi-direct-syscalls-unhooking-2026), los abusos sobre el protocolo Kerberos, las listas de control de acceso (DACLs) en objetos de AD y los tokens de sesión en la nube operan bajo el paraguas de llamadas legítimas del sistema operativo y de la API de Microsoft Graph.
+
+A continuación, analizamos en profundidad los vectores ofensivos más letales en infraestructuras híbridas en 2026: la evolución del Kerberoasting frente al cifrado robusto, la manipulación encubierta mediante **Shadow Credentials** (\`msDS-KeyCredentialLink\`) y el secuestro de tokens **Primary Refresh Token (PRT)** para evadir directivas de Acceso Condicional.
+
+---
+
+## Kerberoasting moderno en 2026: Más allá de TGS-REQ con RC4
+
+El ataque de Kerberoasting clásico se basaba en solicitar un Ticket Granting Service (TGS) para un Service Principal Name (SPN) registrado en una cuenta de usuario de dominio, forzando el cifrado del ticket con el hash NTLM del servicio mediante el tipo de cifrado débil RC4-HMAC (\`etype 23\`). Una vez obtenido el TGS, el hash se crackeaba offline sin interactuar nuevamente con el KDC (Key Distribution Center).
+
+### El declive de RC4 y la ofensiva sobre Kerberos AES-256
+
+Con la retirada paulatina de RC4 en las directivas de seguridad corporativas y los parches acumulativos de Windows Server que fuerzan AES (\`AES256-CTS-HMAC-SHA1-96\` o \`etype 18\`), muchos equipos de seguridad asumieron erróneamente que Kerberoasting era un vector extinto.
+
+En 2026, la realidad ofensiva demuestra lo contrario:
+1. **Crackeo de AES-256 optimizado en GPU:** El formato Hashcat \`-m 19700\` (\`Kerberos 5, etype 18, TGS-REP\`) requiere una derivación de claves PBKDF2 intensiva (4096 iteraciones), lo que reduce la velocidad de computación en comparación con RC4. Sin embargo, clústeres de cómputo dedicados y ataques basados en reglas lingüísticas contextuales (diccionarios corporativos dirigidos) permiten romper contraseñas de servicio débiles en cuestión de horas.
+2. **Targeted Kerberoasting:** Si una cuenta de servicio tiene una contraseña robusta o está configurada como Group Managed Service Account (gMSA), los atacantes no gastan recursos computacionales en ella. En su lugar, abusan de permisos de escritura como \`GenericWrite\` o \`WriteProperty\` sobre cuentas de usuario estándar para asignarles un SPN arbitrario mediante LDAP:
+
+\`\`\`powershell
+# Asignación de SPN a una cuenta vulnerable para targeted Kerberoasting
+Import-Module .\\PowerView.ps1
+Set-DomainObject -Identity "operador-soporte" -Set @{serviceprincipalname="MSSQLSvc/db-replica.corp.internal:1433"}
+\`\`\`
+
+Inmediatamente tras registrar el SPN, el atacante solicita el ticket TGS, extrae el material criptográfico para crackeo offline y revierte el atributo para no levantar sospechas en los sistemas SIEM.
+
+\`\`\`bash
+# Solicitud de TGS minimizando telemetría ruidosa con Impacket
+impacket-GetUserSPNs "corp.local/jdoe:Password123*" -dc-ip 10.10.10.10 -request-user "operador-soporte" -outputfile kerberoast_aes.hash
+\`\`\`
+
+---
+
+## Shadow Credentials: Explotación de msDS-KeyCredentialLink y PKINIT
+
+Una de las técnicas más sofisticadas y sigilosas para lograr persistencia y escalada de privilegios en Active Directory es el abuso del atributo \`msDS-KeyCredentialLink\`, conocido popularmente como **Shadow Credentials**.
+
+### Mecánica del vector: Windows Hello for Business sin contraseña
+
+Introducido por Microsoft para dar soporte a Windows Hello for Business (WHfB) y la autenticación sin contraseña mediante FIDO2/claves asimétricas, el atributo \`msDS-KeyCredentialLink\` almacena estructuras binarias con claves públicas X.509 asociadas a una cuenta de usuario o equipo.
+
+Cuando un atacante obtiene control delegado sobre un objeto de AD —por ejemplo, mediante una relación de herencia mal configurada en una Unidad Organizativa (OU) que le concede privilegios de escritura (\`GenericAll\`, \`WriteDACL\`, o permisos específicos sobre atributos clave)— no necesita resetear la contraseña del usuario objetivo. Modificar \`unicodePwd\` o invocar \`Set-ADAccountPassword\` genera un evento de auditoría crítico (Event ID 4724) y alerta de inmediato al usuario al bloquear su acceso habitual.
+
+En su lugar, el operador genera un par de claves RSA propio e inyecta la clave pública directamente en el atributo \`msDS-KeyCredentialLink\` del usuario objetivo mediante LDAP.
+
+\`\`\`bash
+# Inyección de Shadow Credential en la cuenta del Administrador de Dominio
+python3 pywhisker.py -d "corp.local" -u "operador-comprometido" -p "Temporal2026!" \\
+  --target "svc_admsync" --action "add" --filename "shadow_cert"
+\`\`\`
+
+El script genera un certificado autofirmado protegido por contraseña (\`shadow_cert.pfx\`) cuya clave pública queda registrada en el Directorio Activo como un dispositivo WHfB legítimo.
+
+### Solicitud de TGT mediante PKINIT
+
+A continuación, el atacante utiliza la extensión Kerberos PKINIT (Public Key Cryptography for Initial Authentication) para solicitar un Ticket Granting Ticket (TGT) al KDC utilizando el certificado recién creado:
+
+\`\`\`bash
+# Obtención del TGT y extracción del hash NT mediante PKINIT
+gettgtpkinit.py "corp.local/svc_admsync" -cert-pfx "shadow_cert.pfx" -pfx-pass "PfxPassword123" "svc_admsync.ccache"
+
+# Solicitud de certificado PAC y cálculo del hash NTLM
+export KRB5CCNAME=svc_admsync.ccache
+getnthash.py "corp.local/svc_admsync" -key "AS-REP-encryption-key"
+\`\`\`
+
+El resultado es demoledor: el atacante obtiene un TGT válido y recupera el hash NTLM de la cuenta sin tocar la memoria de LSASS (evitando la telemetría supervisada por el EDR) y sin alterar la contraseña original del usuario.
+
+---
+
+## Del bosque local a la nube: Extracción y secuestro de Primary Refresh Tokens (PRT)
+
+Una vez que el adversario controla una estación de trabajo unida a Microsoft Entra ID (Microsoft Entra Joined o Hybrid Joined), el objetivo siguiente consiste en saltar al plano cloud sin disparar los controles de autenticación multifactor. Es aquí donde entra en juego el **Primary Refresh Token (PRT)**.
+
+### ¿Qué es el PRT y cómo protege la sesión en Windows?
+
+El PRT es un token JSON Web Token (JWT) de larga duración emitido por Microsoft Entra ID a dispositivos registrados. Contiene claims sobre la identidad del usuario, el dispositivo y el estado de cumplimiento (Compliance State). Se almacena de forma segura en el proceso del Local Security Authority Subsystem Service (LSASS) y está respaldado criptográficamente por el chip TPM (Trusted Platform Module) del hardware.
+
+Cuando un usuario interactúa con aplicaciones como Teams, Outlook o portales web corporativos, el componente \`CloudAP\` (Cloud Authentication Provider) de Windows utiliza la clave de transporte del TPM y el PRT para solicitar Access Tokens y Refresh Tokens para cada servicio de forma transparente.
+
+### Abuso de PRT: Pass-the-PRT y bypass de Acceso Condicional
+
+Aunque un atacante no pueda extraer la clave privada del chip TPM directamente debido al aislamiento de hardware, si cuenta con privilegios en la máquina comprometida (o ejecuta código en el contexto de la sesión del usuario víctima), puede interactuar con el broker de autenticación COM (\`TokenBroker\`) de Windows.
+
+A través de esta técnica, conocida como **Pass-the-PRT**:
+1. El atacante solicita al subsistema nativo de Windows la emisión de un token de acceso para la API de Microsoft Graph o el portal de administración de Entra ID.
+2. Dado que la petición proviene de un dispositivo híbrido registrado y con el estado de salud verificado por el TPM, **satisface automáticamente las directivas de Acceso Condicional más estrictas** (como 'Requerir dispositivo marcado como compatible' o 'Requerir autenticación multifactor').
+3. A diferencia del phishing tradicional analizado en nuestro artículo sobre [bypass de MFA con Evilginx 3 y ataques AiTM](/blog/bypass-mfa-evilginx3-aitm-session-hijacking-2026), el abuso de PRT no requiere interacción de la víctima ni suplantación DNS: la credencial ya reside en el equipo comprometido.
+
+Con este token, el atacante puede conectarse a Microsoft Graph, listar todos los recursos del tenant, crear nuevas aplicaciones con permisos delegados o volcar configuraciones de Entra Connect para completar el ciclo de persistencia híbrida.
+
+---
+
+## Estrategia de bastionado y detección defensiva (Blue Team Checklist)
+
+Para neutralizar estos vectores de ataque antes de que un adversario consolide su acceso en toda la organización, los equipos de defensa y securización de infraestructuras deben implementar controles de visibilidad activa e higiene en el directorio:
+
+### 1. Detección KQL: Modificaciones anómalas en msDS-KeyCredentialLink
+
+En Active Directory, cualquier escritura en el atributo de Shadow Credentials genera el evento **Event ID 5136** ('A directory service object was modified') en el log de Seguridad del Domain Controller. La siguiente consulta en **KQL (Kusto Query Language)** para Microsoft Sentinel permite detectar modificaciones no autorizadas:
+
+\`\`\`kusto
+SecurityEvent
+| where EventID == 5136
+| extend ObjectClass = tostring(parse_xml(EventData).DataItem.EventData.Data[4]["#text"])
+| extend AttributeLDAPDisplayName = tostring(parse_xml(EventData).DataItem.EventData.Data[7]["#text"])
+| extend AttributeValue = tostring(parse_xml(EventData).DataItem.EventData.Data[8]["#text"])
+| where AttributeLDAPDisplayName =~ "msDS-KeyCredentialLink"
+| project TimeGenerated, Computer, SubjectAccount, TargetObject = ObjectClass, AttributeLDAPDisplayName, AttributeValue
+\`\`\`
+
+Si el \`SubjectAccount\` que ejecuta la modificación no corresponde a la cuenta de servicio de sincronización de Entra Connect (\`Sync_...\`) o a los procesos automáticos de provisión de WHfB, debe tratarse como un incidente de severidad alta según nuestro [plan de respuesta a incidentes en las primeras 24 horas](/blog/plan-respuesta-incidentes-primeras-24-horas).
+
+### 2. Checklist técnico de mitigación para Active Directory y Entra ID
+
+Aplique de forma sistemática los siguientes controles para reducir la superficie de ataque:
+
+- [ ] **Desactivación de RC4 en Kerberos:** Configure la directiva de dominio 'Network security: Configure encryption types allowed for Kerberos' para exigir exclusivamente AES128 y AES256.
+- [ ] **Migración de SPNs a gMSA:** Convierta todas las cuentas de servicio con SPNs registrados a Group Managed Service Accounts (gMSA). Estas cuentas utilizan contraseñas automáticas de 128 caracteres administradas por el KDC que rotan cada 30 días.
+- [ ] **Auditoría de DACLs y modelo Tiering:** Implemente el modelo de arquitectura de acceso de Microsoft (Enterprise Access Model / Tiering). Ninguna cuenta de soporte de Tier 2 o Tier 1 debe poseer permisos de escritura sobre unidades organizativas que contengan cuentas privilegiadas.
+- [ ] **Inclusión en el grupo 'Protected Users':** Integre a todos los administradores en el grupo de seguridad Protected Users. Esto impide el almacenamiento de credenciales NTLM en LSASS, bloquea la delegación Kerberos no restringida y restringe la vida útil de los tickets TGT.
+- [ ] **Políticas de Acceso Condicional con Token Protection:** En Entra ID, habilite la funcionalidad de Token Protection for Conditional Access. Esta directiva vincula criptográficamente el token de sesión a la clave TPM del dispositivo emisor, neutralizando el robo y la reutilización de tokens en equipos externos.
+- [ ] **Segregación estricta de Entra Connect:** El servidor que ejecuta Microsoft Entra Connect debe tratarse como un activo Tier 0 con el mismo nivel de bastionado que un Controlador de Dominio, aplicando principios de [arquitectura Zero Trust](/blog/arquitectura-zero-trust-implementacion-empresas) y [bastionado de servidores](/blog/hardening-servidores-linux-cloud-checklist-seguridad).
+`,
+  },
+  {
     slug: "seguridad-agentes-ia-prompt-injection-mcp-hardening-2026",
     title: "Seguridad en Agentes Autónomos de IA: Inyección Indirecta de Prompts, Exfiltración vía MCP y Hardening en 2026",
     seoTitle: "Seguridad en Agentes IA: Inyección de Prompts y MCP 2026",
