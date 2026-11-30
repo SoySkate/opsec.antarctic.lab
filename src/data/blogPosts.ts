@@ -12,6 +12,231 @@ export interface BlogPost {
 
 export const blogPosts: BlogPost[] = [
   {
+    slug: "hardening-kubernetes-container-escape-ebpf-cilium-kyverno-2026",
+    title: "Hardening de Clústeres Kubernetes en 2026: De Container Escape y Abuso de RBAC a Zero Trust con eBPF, Cilium y Kyverno",
+    seoTitle: "Hardening Kubernetes 2026: Container Escape y eBPF",
+    seoDescription: "Guía técnica de seguridad en Kubernetes en 2026: vectores de container escape, abuso de ServiceAccounts y hardening con eBPF, Cilium y políticas Kyverno.",
+    category: "Hardening & Cloud Security",
+    excerpt: "El compromiso de un pod en producción no debe traducirse en el control total del clúster cloud. Desgranamos las técnicas de escape de contenedores, la explotación de ServiceAccounts y tokens proyectados, y la implementación de una defensa Zero Trust con eBPF, Cilium y Kyverno en 2026.",
+    image: "/images/blog/hardening-servidores.jpg",
+    date: "2026-11-30",
+    content: `## La ilusión del aislamiento de contenedores en entornos Cloud Native
+
+En el ecosistema cloud de 2026, los contenedores siguen rigiéndose bajo una verdad fundamental del kernel de Linux: **un contenedor no es una máquina virtual**. A diferencia de los hipervisores de Tipo 1, que proporcionan aislamiento criptográfico y de memoria respaldado por hardware, los contenedores son simplemente procesos aislados mediante *namespaces* (pid, net, ipc, mnt, uts, user) y regulados por *cgroups* (control groups v2).
+
+Cuando las organizaciones despliegan clústeres en Amazon EKS, Google GKE, Azure AKS o arquitecturas bare-metal, frecuentemente asumen que la barrera del runtime de contenedores (como containerd o CRI-O) detendrá el avance de un atacante. Sin embargo, en las operaciones de Red Teaming y auditoría ofensiva, el compromiso de un único pod expuesto a través de vulnerabilidades en aplicaciones web —analizadas en nuestra [guía de pentesting web y OWASP](/blog/guia-pentesting-web-owasp-top-10-2026)— suele ser la antesala de un escalado fulminante hacia los nodos y el plano de control.
+
+Si a esto sumamos la integración de microservicios con endpoints de orquestación y herramientas autónomas, como las estudiadas en nuestro artículo sobre [seguridad en agentes de IA y protocolos de ejecución](/blog/seguridad-agentes-ia-prompt-injection-mcp-hardening-2026), una intrusión en el pod concede acceso directo a la red interna del clúster y al bus de mensajería de la infraestructura.
+
+A continuación, analizamos los vectores reales de **container breakout**, el abuso sistemático de credenciales en Kubernetes y la arquitectura defensiva moderna basada en **eBPF (Extended Berkeley Packet Filter)**, políticas de red con **Cilium** y control de admisión declarativo con **Kyverno**.
+
+---
+
+## Anatomía del Container Escape: De RCE en el Pod al Root del Nodo
+
+El objetivo primario de un operador de Red Team tras obtener ejecución remota de código (RCE) dentro de un pod es romper las barreras del namespace y tomar el control del nodo anfitrión (*worker node*). En entornos corporativos de 2026, los tres vectores de escape más prevalentes son:
+
+### 1. Contenedores privilegiados y abuso de Linux Capabilities
+
+A pesar de las recomendaciones continuas de seguridad, numerosos despliegues aún ejecutan contenedores con \`securityContext.privileged: true\` o con capacidades peligrosas añadidas explícitamente (\`CAP_SYS_ADMIN\`, \`CAP_SYS_PTRACE\`, \`CAP_NET_ADMIN\`, \`CAP_DAC_OVERRIDE\`).
+
+Cuando un pod dispone de \`CAP_SYS_ADMIN\` y comparte el namespace de procesos con el nodo (\`hostPID: true\`), el atacante puede saltar al espacio de nombres raíz mediante la utilidad \`nsenter\`:
+
+\`\`\`bash
+# Escape directo al espacio de nombres del host utilizando nsenter
+# Localiza el proceso init (PID 1) del nodo anfitrión
+nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/bash
+\`\`\`
+
+Si el atacante dispone de privilegios dentro del contenedor pero no de \`hostPID\`, puede abusar de la funcionalidad de notificación de cgroups (\`release_agent\`) o montar dispositivos de bloque del host directamente:
+
+\`\`\`bash
+# Localizar discos físicos del nodo montados en /dev
+fdisk -l
+# Montar la partición raíz del sistema operativo anfitrión
+mkdir -p /mnt/host_root
+mount /dev/nvme0n1p1 /mnt/host_root
+chroot /mnt/host_root /bin/bash
+\`\`\`
+
+Una vez dentro del chroot del nodo, el adversario dispone de privilegios de \`root\` sobre el sistema de archivos del sistema operativo base, pudiendo extraer claves SSH, manipular procesos del sistema anfitrión como se detalla en nuestra guía de [evasión de EDR y desenganche de llamadas](/blog/evasion-edr-amsi-direct-syscalls-unhooking-2026), o leer el kubelet kubeconfig.
+
+### 2. Montajes de volúmenes hostPath y exposición de Sockets de Runtime
+
+Otra mala práctica crítica consiste en montar rutas del host (\`hostPath\`) dentro del pod para tareas de recolección de logs, monitorización o soporte. Montar \`/var/run/docker.sock\` o el socket moderno de containerd (\`/run/containerd/containerd.sock\`) equivale a entregar acceso root irrestricto sobre la máquina:
+
+\`\`\`bash
+# Interactuando directamente con el socket del runtime para desplegar un contenedor host
+crictl --runtime-endpoint unix:///run/containerd/containerd.sock runp host-takeover-pod.json
+\`\`\`
+
+---
+
+## Explotación del Plano de Control: Tokens de ServiceAccount y Movimiento Lateral
+
+Incluso sin lograr un escape directo al sistema de archivos del nodo, un atacante dentro de un pod puede comprometer todo el clúster a través de la API de Kubernetes.
+
+### El riesgo del automount de ServiceAccount Tokens
+
+Por diseño histórico, Kubernetes monta automáticamente un token JWT de autenticación en la ruta:
+\`/var/run/secrets/kubernetes.io/serviceaccount/token\`
+
+Junto a este token se encuentra el certificado de la CA (\`ca.crt\`) y el archivo de namespace. Si el pod utiliza la cuenta de servicio por defecto (\`default\`) y los administradores han concedido permisos excesivos a nivel de namespace o clúster (RoleBinding o ClusterRoleBinding), el atacante puede interactuar con el servidor API (\`https://kubernetes.default.svc\`):
+
+\`\`\`bash
+# Extracción de credenciales del pod
+export KUBE_TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+export KUBE_CA=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+
+# Enumeración de permisos efectivos con la API de Kubernetes
+curl -s --cacert $KUBE_CA -H "Authorization: Bearer $KUBE_TOKEN" \\
+  https://kubernetes.default.svc/apis/authorization.k8s.io/v1/selfsubjectrulesreviews \\
+  -X POST -H "Content-Type: application/json" -d '{"spec":{"namespace":"default"}}' | jq .
+\`\`\`
+
+### Escalada de privilegios en RBAC
+
+Entre los permisos más peligrosos detectados habitualmente en auditorías de seguridad se encuentran:
+- **Verbos \`create\` en \`pods\` o \`daemonsets\`:** Permite al atacante desplegar un nuevo pod malicioso con \`privileged: true\` y montar la raíz del nodo.
+- **Acceso a \`secrets\`:** Extracción de credenciales de bases de datos, certificados TLS y claves API corporativas.
+- **Verbo \`impersonate\`:** Permite suplantar a usuarios privilegiados como \`system:masters\` o \`cluster-admin\`.
+- **Acceso a metadatos del proveedor cloud (IMDS):** Si el clúster no restringe el acceso a \`169.254.169.254\` (Instance Metadata Service), el pod puede robar credenciales temporales de IAM (AWS IRSA, GCP Workload Identity o Azure Managed Identity), habilitando el pivoteo desde el contenedor hacia la consola cloud, con paralelismos directos con el asalto a [identidades híbridas en Active Directory y Entra ID](/blog/active-directory-hibrido-kerberoasting-shadow-credentials-entra-id-2026).
+
+---
+
+## Detección en Tiempo Real con eBPF: Superando las limitaciones del EDR tradicional
+
+Los agentes de seguridad tradicionales en espacio de usuario (*user-space*) sufren graves deficiencias en entornos de contenedores: introducen sobrecarga de CPU, pierden la correlación de metadatos efímeros del clúster y pueden ser cegados si el atacante manipula los namespaces de procesos.
+
+En 2026, el estándar de monitorización y defensa en profundidad es **eBPF (Extended Berkeley Packet Filter)**. eBPF permite ejecutar programas seguros y verificados directamente en el kernel de Linux sin recompilar el núcleo ni cargar módulos no estables.
+
+### Instrumentación con Falco en el Kernel
+
+Herramientas basadas en eBPF como **Falco** interceptan las llamadas al sistema (*syscalls*) como \`execve\`, \`setns\`, \`ptrace\` o \`socket\` en el momento exacto en que se producen, enriqueciéndolas con el contexto del clúster (Pod Name, Namespace, Imagen y User ID).
+
+A continuación se muestra una regla de Falco en YAML diseñada para detectar intentos de spawn de shells interactivas en pods de producción:
+
+\`\`\`yaml
+- rule: Shell Interactiva No Autorizada en Contenedor de Produccion
+  desc: Detecta la ejecucion de una shell (bash/sh) dentro de un pod productivo
+  condition: >
+    spawned_process and container
+    and k8s.ns.name in (production, payments, core-banking)
+    and proc.name in (bash, sh, zsh, dash, ash)
+    and not user.name in (allowed_admin_service)
+  output: >
+    ALERTA CRITICA - Shell ejecutada en pod de produccion
+    (usuario=%user.name pod=%k8s.pod.name ns=%k8s.ns.name contenedor=%container.name
+    comando=%proc.cmdline imagen=%container.image.repository parent=%proc.pname)
+  priority: CRITICAL
+  tags: [k8s, execution, container_escape, zero_trust]
+\`\`\`
+
+Al operar a nivel de kernel vía eBPF, esta detección no puede ser evadida simplemente modificando el PATH o recreando binarios dentro del contenedor.
+
+---
+
+## Arquitectura Defensiva: Cilium Network Policies y Admisión con Kyverno
+
+Para erradicar la superficie de ataque de raíz, la seguridad en Kubernetes debe implementarse bajo los [principios fundamentales de Zero Trust](/blog/arquitectura-zero-trust-implementacion-empresas): verificar explícitamente, otorgar el mínimo privilegio y asumir la brecha (*assume breach*).
+
+### 1. Microsegmentación de Red y Egress Filtering con Cilium
+
+Por defecto, la red de Kubernetes es plana: cualquier pod puede comunicarse con cualquier otro pod en cualquier namespace, y realizar conexiones salientes arbitrarias a Internet. Esto permite que un pod comprometido descargue kits de rootkit o establezca una conexión reversa a un servidor C2.
+
+Utilizando **Cilium** (que reemplaza \`kube-proxy\` mediante eBPF), podemos definir políticas de capa 3, capa 4 y capa 7 con filtrado DNS nativo:
+
+\`\`\`yaml
+apiVersion: "cilium.io/v2"
+kind: CiliumNetworkPolicy
+metadata:
+  name: microservicio-pagos-egress-restrictivo
+  namespace: payments
+spec:
+  endpointSelector:
+    matchLabels:
+      app: payments-service
+  ingress:
+    # Solo permite tráfico entrante desde el Ingress Gateway
+    - fromEndpoints:
+        - matchLabels:
+            app: ingress-nginx
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+  egress:
+    # 1. Permite resoluciones DNS únicamente contra CoreDNS del cluster
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+          rules:
+            dns:
+              - matchPattern: "*.bank.corp.internal"
+    # 2. Permite conexión HTTPS únicamente a la pasarela de pago autorizada por FQDN
+    - toFQDNs:
+        - matchName: "api.stripe.com"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    # Cualquier otra conexion saliente (incluyendo reverse shells a IPs externas) es bloqueada
+\`\`\`
+
+### 2. Políticas de Admisión Declarativas con Kyverno
+
+El control de admisión garantiza que ningún manifiesto inseguro sea desplegado en el clúster. **Kyverno** permite escribir políticas como recursos nativos de Kubernetes sin necesidad de aprender lenguajes complejos como Rego:
+
+\`\`\`yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: forzar-pod-security-restricted
+spec:
+  validationFailureAction: Enforce
+  rules:
+    - name: bloquear-privilegios-y-root
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      validate:
+        message: "Los pods deben ejecutarse como no-root, sin privilegios y con filesystem de solo lectura."
+        pattern:
+          spec:
+            containers:
+              - securityContext:
+                  allowPrivilegeEscalation: false
+                  privileged: false
+                  readOnlyRootFilesystem: true
+                  runAsNonRoot: true
+                  capabilities:
+                    drop:
+                      - ALL
+\`\`\`
+
+---
+
+## Checklist de Hardening para Clústeres Kubernetes en 2026 (Blue Team)
+
+Aplique sistemáticamente los siguientes controles para blindar sus clústeres frente a intrusiones y mitigar el impacto ante incidentes de seguridad, en sintonía con las recomendaciones de [hardening de servidores y sistemas cloud](/blog/hardening-servidores-linux-cloud-checklist-seguridad) y nuestro [plan de respuesta a incidentes en las primeras 24 horas](/blog/plan-respuesta-incidentes-primeras-24-horas):
+
+- [ ] **Desactivación de automount de tokens:** Configure \`automountServiceAccountToken: false\` en la definición de todos los ServiceAccounts y Pods que no requieran comunicación con el API Server.
+- [ ] **Migración a Projected Service Account Tokens:** Utilice tokens con expiración temporal corta (TTL ≤ 3600s) y vinculación a la audiencia (\`audience\`) específica del servicio receptor.
+- [ ] **Bloqueo estricto del Instance Metadata Service (IMDS):** Force el uso de IMDSv2 con Hop Limit configurado en 1 en instancias EC2, o aplique una política CiliumNetworkPolicy que bloquee el acceso al CIDR \`169.254.169.254/32\` a todos los pods de aplicación.
+- [ ] **Adopción de Pod Security Standards en modo Restricted:** Habilite las etiquetas \`pod-security.kubernetes.io/enforce: restricted\` en todos los namespaces del clúster para impedir el uso de \`hostPath\`, \`hostNetwork\`, \`hostPID\` y capacidades inseguras.
+- [ ] **Root Filesystem de solo lectura:** Despliegue todos los contenedores con \`readOnlyRootFilesystem: true\`. Si la aplicación necesita escribir archivos temporales, monte volúmenes \`emptyDir\` respaldados en memoria (\`medium: Memory\`) con límites estrictos de tamaño.
+- [ ] **Cifrado de Secretos en Reposo con KMS:** Configure \`EncryptionConfiguration\` en el plano de control para que los objetos \`Secret\` almacenados en etcd se cifren con claves administradas en AWS KMS, Google Cloud KMS o HashiCorp Vault.
+- [ ] **Auditoría continua de RBAC:** Prohíba el uso de comodines (\`*\`) en recursos y verbos de RoleBindings. Ejecute herramientas de análisis estático como \`kube-bench\` y \`rback\` de forma programada en pipelines de integración continua.
+- [ ] **Defensa de runtime basada en eBPF:** Despliegue sondas eBPF como Cilium Tetragon o Falco en todos los nodos de trabajo para detectar la ejecución anómala de binarios y escapes de namespaces a nivel de kernel.`
+  },
+  {
     slug: "active-directory-hibrido-kerberoasting-shadow-credentials-entra-id-2026",
     title: "Ataques en Active Directory Híbrido y Entra ID en 2026: Kerberoasting Avanzado, Shadow Credentials y Abuso de Tokens PRT",
     seoTitle: "Active Directory y Entra ID: Kerberoasting y PRT 2026",
