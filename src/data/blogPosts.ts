@@ -12,6 +12,198 @@ export interface BlogPost {
 
 export const blogPosts: BlogPost[] = [
   {
+    slug: "threat-hunting-infraestructura-c2-ja4-beaconing-suricata-sigma-2026",
+    title: "Threat Hunting de Infraestructura C2 en 2026: Fingerprinting JA4+, Análisis de Beaconing y Detección con Zeek, Suricata y Sigma",
+    seoTitle: "Threat Hunting C2 en 2026: JA4+, Beaconing y Suricata",
+    seoDescription: "Guía técnica de Threat Hunting C2 en 2026: caza implantes Sliver y Havoc con huellas JA4+, análisis de beaconing con jitter y reglas Zeek, Suricata y Sigma.",
+    category: "Threat Intelligence & OSINT",
+    excerpt: "Cuando los implantes modernos evaden el EDR y cifran sus comunicaciones sobre TLS 1.3 y CDNs legítimas, la red sigue revelando patrones imposibles de ocultar por completo. Analizamos cómo cazar servidores de Comando y Control (C2) en 2026 mediante huellas JA4+, detección matemática de beaconing con jitter y reglas de Zeek, Suricata y Sigma.",
+    image: "/images/blog/osint-darkweb.jpg",
+    date: "2026-12-10",
+    content: `## Por qué la caza de infraestructura C2 exige ir más allá de los IoCs estáticos
+
+En las intrusiones modernas de 2026, depender exclusivamente de listas de direcciones IP o dominios maliciosos (*IoCs atómicos*) equivale a llegar siempre tarde. Los operadores de Red Team y grupos APT rotan sus *redirectors* cada pocas horas, ocultan sus servidores de Comando y Control (**C2**) detrás de redes CDN o servicios cloud legítimos y emplean perfiles maleables en frameworks como **Sliver**, **Havoc**, **Mythic** o **Cobalt Strike** para imitar tráfico HTTPS corporativo.
+
+Incluso cuando el adversario logra sortear los controles del endpoint mediante técnicas de [evasión de EDR y llamadas directas al sistema](/blog/evasion-edr-amsi-direct-syscalls-unhooking-2026), el implante necesita mantener un canal de comunicación con su operador. Al igual que el [análisis forense de memoria RAM](/blog/analisis-forense-memoria-ram-dfir-volatility3-malware-fileless-2026) expone el código inyectado en el host, el **Threat Hunting de red** expone las invariantes de protocolo, la periodicidad temporal y las anomalías criptográficas que delatan a un canal C2 activo.
+
+---
+
+## Arquitectura moderna de infraestructura C2: qué buscan ocultar los adversarios
+
+Para cazar eficazmente una infraestructura C2 hay que comprender cómo la construyen los adversarios con buen OpSec:
+
+- **Redirectors efímeros y proxying inverso:** El servidor de equipo (*teamserver*) nunca se expone a Internet. Delante operan nodos Nginx, Caddy o Cloudflare Workers que filtran peticiones por *User-Agent*, cabeceras HTTP o URI exacta, devolviendo contenido benigno a los escáneres defensivos.
+- **Tráfico cifrado sobre TLS 1.3 y HTTP/2 o QUIC:** Oculta el payload y neutraliza la inspección tradicional basada en firmas en claro cuando no existe descifrado TLS en el perímetro.
+- **Sleep y Jitter adaptativo:** En lugar de conectarse cada 60 segundos exactos, el implante introduce una variación aleatoria (*jitter* del 15% al 40%) o restringe sus llamadas a horario laboral para mimetizarse con la telemetría legítima.
+- **Abuso de servicios legítimos (Living off Trusted Sites):** Exfiltración y señalización a través de APIs de Microsoft Graph, GitHub, Slack o almacenamiento en la nube, complementando estrategias de [arquitectura Zero Trust](/blog/arquitectura-zero-trust-implementacion-empresas) donde el control de egreso resulta decisivo.
+
+---
+
+## Fingerprinting TLS de nueva generación: de JA3 a JA4+
+
+Durante años, **JA3/JA3S** fue el estándar para identificar clientes y servidores TLS por el orden de sus *cipher suites* y extensiones. Sin embargo, la aleatorización de extensiones TLS en navegadores modernos (Chrome, Edge, Firefox) rompió la estabilidad de los hashes JA3, generando miles de falsos positivos.
+
+En 2026, el estándar operativo para ciberinteligencia y Threat Hunting es la familia **JA4+**, diseñada para ser resistente a la aleatorización, legible por humanos y aplicable a múltiples capas de red:
+
+- **\`JA4\` (Cliente TLS/QUIC):** Ordena alfabéticamente las extensiones y cifrados antes de calcular el hash, e incluye protocolo (\`t\` para TCP, \`q\` para QUIC), versión TLS, presencia de SNI, número de cifrados, extensiones y ALPN. Un implante compilado en Go (como Sliver) o basado en WinHTTP/WinINet presenta una huella \`JA4\` completamente distinta a la del navegador corporativo que intenta suplantar en su cabecera \`User-Agent\`.
+- **\`JA4S\` (Respuesta del servidor TLS):** Caracteriza la configuración del *redirector* o *teamserver* C2.
+- **\`JA4H\` (Cliente HTTP):** Modela el método, versión HTTP, orden de cabeceras y cookies, exponiendo discrepancias entre perfiles C2 maleables y navegadores reales.
+- **\`JA4X\` (Certificados X.509):** Agrupa certificados autofirmados o emitidos con patrones idénticos en campañas masivas, algo crítico al correlacionar infraestructura externa junto con técnicas de [OSINT y ciberinteligencia](/blog/osint-ciberinteligencia-monitorizacion-dark-web).
+
+### Caza de discrepancias JA4 en logs de Zeek
+
+Con el paquete oficial de JA4 habilitado en **Zeek**, una de las búsquedas de mayor rendimiento consiste en cruzar el \`User-Agent\` declarado con la huella \`JA4\` observada o aislar huellas poco frecuentes (*long-tail hunting*) que generan alto volumen de sesiones salientes:
+
+\`\`\`bash
+# Identificar huellas JA4 poco frecuentes con múltiples conexiones salientes en ssl.log de Zeek
+zeek-cut id.orig_h id.resp_h server_name ja4 ja4s < ssl.log | \\
+  awk '{key=$4"|"$5"|"$3; count[key]++; hosts[key]=$1} END {
+    for (k in count) if (count[k] >= 25) printf "%6d  %-55s  src=%s\\n", count[k], k, hosts[k]
+  }' | sort -rn | head -n 20
+\`\`\`
+
+Cuando un host interno declara un \`User-Agent\` de Chrome 130 sobre Windows, pero su huella \`JA4\` carece de ALPN \`h2\` o coincide con la pila TLS estándar de Go (\`crypto/tls\`) o Python, el analista dispone de una pista de alta fidelidad que no depende de que la IP de destino sea conocida previamente.
+
+---
+
+## Detección matemática de Beaconing con Jitter
+
+Incluso si el atacante imita perfectamente el TLS del sistema operativo utilizando APIs nativas de Windows, un implante interactivo mantiene una **cadencia estadística** distinta a la navegación humana. La navegación real produce ráfagas irregulares (*bursts*) con grandes pausas; un beacon C2 produce intervalos acotados alrededor de una media con tamaños de respuesta muy homogéneos (cuando no hay tareas en cola).
+
+### Análisis de periodicidad con Python sobre telemetría Zeek/Proxy
+
+El siguiente script analiza pares \`(origen, destino)\` a partir de marcas de tiempo de \`conn.log\`, calculando el **coeficiente de variación (CV)** de los intervalos entre conexiones y la dispersión de bytes enviados/recibidos para priorizar candidatos a beaconing incluso con *jitter* del 30%:
+
+\`\`\`python
+#!/usr/bin/env python3
+import csv
+import math
+from collections import defaultdict
+from statistics import mean, stdev
+
+def detect_beaconing(conn_tsv, min_conns=30, max_cv=0.35):
+    flows = defaultdict(list)
+    with open(conn_tsv, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh, delimiter="\\t")
+        for row in reader:
+            try:
+                key = (row["id.orig_h"], row["id.resp_h"], row["id.resp_p"])
+                flows[key].append((float(row["ts"]), int(row["orig_bytes"]), int(row["resp_bytes"])))
+            except (ValueError, KeyError):
+                continue
+
+    for (src, dst, port), events in flows.items():
+        if len(events) < min_conns:
+            continue
+        events.sort(key=lambda x: x[0])
+        deltas = [events[i][0] - events[i - 1][0] for i in range(1, len(events)) if events[i][0] > events[i - 1][0]]
+        if len(deltas) < min_conns - 1:
+            continue
+
+        avg_delta = mean(deltas)
+        if avg_delta < 5.0:  # Descartar ráfagas HTTP normales
+            continue
+
+        cv_time = stdev(deltas) / avg_delta
+        resp_sizes = [e[2] for e in events]
+        cv_size = (stdev(resp_sizes) / mean(resp_sizes)) if mean(resp_sizes) > 0 else 1.0
+
+        if cv_time <= max_cv and cv_size <= 0.25:
+            print(f"[BEACON CANDIDATE] {src} -> {dst}:{port} | n={len(events)} | "
+                  f"sleep~{avg_delta:.1f}s | CV_time={cv_time:.2f} | CV_size={cv_size:.2f}")
+
+if __name__ == "__main__":
+    detect_beaconing("conn_export.tsv")
+\`\`\`
+
+Este enfoque complementa herramientas especializadas como **RITA** (*Real Intelligence Threat Analytics*) y permite filtrar falsos positivos excluyendo dominios de telemetría corporativa conocidos (actualizaciones de EDR, NTP o sincronización de correo).
+
+---
+
+## Reglas accionables de detección: Suricata y Sigma
+
+Una vez identificados los patrones de infraestructura y comportamiento C2, el siguiente paso consiste en codificar esa inteligencia en detecciones continuas a nivel de sensor de red (**Suricata**) y SIEM (**Sigma**).
+
+### Regla Suricata para anomalías de certificados y tráfico C2
+
+Muchos *teamservers* y *redirectors* desplegados con automatización defectuosa exponen certificados recién emitidos de vida corta con sujetos genéricos, o establecen tráfico HTTP/HTTPS directo a direcciones IP literales sin cabecera SNI:
+
+\`\`\`suricata
+alert tls $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANTARCTIC-C2 Posible trafico TLS saliente a IP literal sin SNI";
+    flow:established,to_server;
+    tls.sni; content:!""; bsize:0;
+    pcre:"/^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$/";
+    classtype:trojan-activity;
+    sid:202612101; rev:1;
+)
+
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANTARCTIC-C2 Posible perfil maleable con User-Agent de navegador y ausencia de cabeceras estandar";
+    flow:established,to_server;
+    http.user_agent; content:"Mozilla/5.0"; startswith;
+    http.header_names; content:!"Accept-Language"; content:!"Sec-Fetch-";
+    threshold:type threshold, track by_src, count 10, seconds 600;
+    classtype:command-and-control;
+    sid:202612102; rev:1;
+)
+\`\`\`
+
+### Regla Sigma para correlacionar beacons y anomalías JA4 en SIEM
+
+Para equipos Blue Team que centralizan logs de Zeek o firewalls de nueva generación en SIEM (Elastic, Splunk o Microsoft Sentinel), esta regla Sigma detecta conexiones persistentes con huellas JA4 anómalas hacia dominios recién registrados o sin categorizar:
+
+\`\`\`yaml
+title: Posible Canal C2 por Discrepancia JA4 y Destino No Categorizado
+id: 9b4e2f10-7c31-4a8e-9e21-88c4f1d2026a
+status: experimental
+description: Detecta trafico TLS saliente con huella JA4 asociada a librerias Go/Python/Sliver suplantando navegadores o conectando a dominios sin categorizar.
+author: Antarctic Lab Threat Hunting Team
+date: 2026-12-10
+logsource:
+  category: zeek
+  service: ssl
+detection:
+  selection_tls:
+    ja4|startswith:
+      - 't13d190900_'
+      - 't13d1715h2_'
+    validation_status|contains:
+      - 'self signed'
+      - 'unable to get local issuer certificate'
+  filter_internal:
+    id.resp_h|cidr:
+      - '10.0.0.0/8'
+      - '172.16.0.0/12'
+      - '192.168.0.0/16'
+  condition: selection_tls and not filter_internal
+falsepositives:
+  - Herramientas internas de desarrollo o agentes de monitorizacion con certificados internos no confiables.
+level: high
+tags:
+  - attack.command_and_control
+  - attack.t1071.001
+  - attack.t1573.002
+\`\`\`
+
+Asimismo, en campañas que combinan robo de sesiones mediante [bypass de MFA con Evilginx 3](/blog/bypass-mfa-evilginx3-aitm-session-hijacking-2026), la correlación de huellas \`JA4S\` y \`JA4X\` permite pivotar desde un único dominio de phishing hacia toda la infraestructura de *redirectors* del mismo operador en motores como Shodan o Censys.
+
+---
+
+## Checklist Operativo de Threat Hunting C2 (2026)
+
+Integra estas comprobaciones en tu cadencia semanal de caza proactiva de amenazas y en los ejercicios de Purple Team:
+
+- [ ] **Telemetría de red enriquecida:** Zeek o sensor NDR desplegado en el perímetro y segmentos críticos con soporte activo para **JA4, JA4S, JA4H y JA4X**.
+- [ ] **Análisis de cola larga (*Long-Tail Hunting*):** Revisión semanal de los pares \`(JA4, server_name)\` menos frecuentes con alto recuento de sesiones salientes.
+- [ ] **Detección de beaconing con jitter:** Ejecución automatizada de análisis de periodicidad (CV temporal y tamaño de respuesta) sobre \`conn.log\` y logs de proxy web.
+- [ ] **Control estricto de egreso:** Bloqueo de tráfico TLS saliente directo a direcciones IP literales, puertos no estándar y dominios recién registrados (*Newly Registered Domains* < 30 días).
+- [ ] **Correlación con contexto de endpoint:** Cruce inmediato de cualquier beacon sospechoso con el proceso origen (Sysmon Event ID 3 / EDR) y, ante anomalías, preservación de memoria volátil siguiendo un [plan de respuesta a incidentes](/blog/plan-respuesta-incidentes-primeras-24-horas).
+- [ ] **Pivoting OSINT sobre infraestructura externa:** Búsqueda activa de certificados \`JA4X\`, banners JARM y configuraciones HTTP idénticas para bloquear *redirectors* de respaldo antes de que el adversario rote su C2.
+
+En 2026, cazar infraestructura C2 con eficacia no consiste en perseguir direcciones IP efímeras, sino en atacar las invariantes técnicas del adversario: su pila criptográfica (\`JA4+\`), su cadencia de comunicación y los errores de OpSec de sus *redirectors*.`
+  },
+  {
     slug: "seguridad-cicd-cadena-suministro-github-actions-slsa-sigstore-2026",
     title: "Seguridad en CI/CD y Cadena de Suministro en 2026: Explotación de GitHub Actions, Persistencia en Runners y Hardening con OIDC, SLSA y Sigstore",
     seoTitle: "Seguridad CI/CD 2026: GitHub Actions, SLSA y Sigstore",
