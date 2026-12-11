@@ -16,6 +16,11 @@
     <priority>0.9</priority>
   </url>
   <url>
+    <loc>https://opsec.antarcticlab.dev/blog/criptografia-post-cuantica-pqc-ml-kem-tls13-openssh-hardening-2026</loc>
+    <lastmod>2026-12-11</lastmod>
+    <priority>0.8</priority>
+  </url>
+  <url>
     <loc>https://opsec.antarcticlab.dev/blog/threat-hunting-infraestructura-c2-ja4-beaconing-suricata-sigma-2026</loc>
     <lastmod>2026-12-10</lastmod>
     <priority>0.8</priority>

@@ -12,6 +12,152 @@ export interface BlogPost {
 
 export const blogPosts: BlogPost[] = [
   {
+    slug: "criptografia-post-cuantica-pqc-ml-kem-tls13-openssh-hardening-2026",
+    title: "Criptografía Post-Cuántica (PQC) en 2026: Defensa contra Harvest Now, Decrypt Later y Migración Práctica a ML-KEM y ML-DSA en TLS 1.3 y OpenSSH",
+    seoTitle: "Criptografía Post-Cuántica 2026: ML-KEM en TLS 1.3 y SSH",
+    seoDescription: "Guía técnica de criptografía post-cuántica (PQC) en 2026: frena ataques HNDL, audita con CBOM y despliega ML-KEM y ML-DSA en TLS 1.3, Nginx y OpenSSH.",
+    category: "Hardening & Cloud Security",
+    excerpt: "Los adversarios estatales ya interceptan y almacenan tráfico cifrado hoy para descifrarlo en el futuro (Harvest Now, Decrypt Later). Analizamos los estándares NIST FIPS 203/204/205 y cómo desplegar intercambio de claves híbrido X25519MLKEM768 en TLS 1.3, Nginx y OpenSSH, junto con inventarios CBOM y criptoagilidad.",
+    image: "/images/blog/zero-trust.jpg",
+    date: "2026-12-11",
+    content: `## Por qué la criptografía post-cuántica es una urgencia operativa en 2026
+
+Durante años, la amenaza cuántica sobre RSA y la criptografía de curva elíptica (ECC) se trató como un escenario teórico a largo plazo. En 2026, ese enfoque resulta inaceptable para cualquier CISO, arquitecto de seguridad u operador de OpSec debido al modelo de amenaza **HNDL (*Harvest Now, Decrypt Later*)**: actores estatales y servicios de inteligencia interceptan y archivan hoy tráfico TLS, túneles VPN y comunicaciones sensibles con la certeza de descifrarlo en cuanto dispongan de un ordenador cuántico criptográficamente relevante (CRQC) capaz de ejecutar el algoritmo de Shor.
+
+Si tu organización maneja propiedad intelectual, secretos industriales, historiales clínicos, comunicaciones diplomáticas o identidades de alto riesgo con una vida útil de confidencialidad superior a 7-10 años, **tus datos ya están expuestos hoy si viajan únicamente bajo intercambio de claves clásico**. Además, los marcos regulatorios europeos —como la [Directiva NIS2 y el RGPD](/blog/directiva-nis2-rgpd-requisitos-ciberseguridad-empresas)— y las hojas de ruta CNSA 2.0 exigen demostrar **criptoagilidad** e inventarios criptográficos actualizados.
+
+---
+
+## Estándares NIST PQC vigentes y enfoque híbrido
+
+Tras la publicación definitiva de los estándares del NIST, la industria cuenta en 2026 con primitivas maduras basadas en retículos (*lattices*) y hashes, ya integradas en OpenSSL 3.5+, BoringSSL, OpenSSH y los principales navegadores:
+
+- **FIPS 203 — ML-KEM (anteriormente CRYSTALS-Kyber):** Mecanismo de encapsulación de claves (KEM) diseñado para sustituir a ECDH/DH en el establecimiento de secretos compartidos. Sus perfiles principales son \`ML-KEM-768\` (equivalente en seguridad a AES-192, recomendado por defecto) y \`ML-KEM-1024\`.
+- **FIPS 204 — ML-DSA (anteriormente CRYSTALS-Dilithium):** Esquema de firma digital de propósito general para certificados X.509, autenticación de servidores y firma de artefactos en pipelines de [seguridad CI/CD y cadena de suministro](/blog/seguridad-cicd-cadena-suministro-github-actions-slsa-sigstore-2026).
+- **FIPS 205 — SLH-DSA (anteriormente SPHINCS+):** Firma digital sin estado basada exclusivamente en funciones hash; más pesada en tamaño, pero ideal como respaldo conservador para raíces PKI de larga duración o firma de firmware.
+
+### Por qué desplegar criptografía híbrida antes que PQC puro
+
+En producción durante 2026, la mejor práctica tanto para [arquitecturas Zero Trust](/blog/arquitectura-zero-trust-implementacion-empresas) como para entornos de [OpSec con hardware aislado](/blog/opsec-anonimato-operativo-hardware-aislado-qubes-whonix-2026) consiste en utilizar **intercambio de claves híbrido** —específicamente **\`X25519MLKEM768\`**—. Este mecanismo combina la curva elíptica clásica X25519 con ML-KEM-768: el secreto compartido solo se rompe si el adversario logra vulnerar *ambos* algoritmos simultáneamente, protegiendo tanto contra ataques cuánticos futuros como contra posibles debilidades matemáticas emergentes en algoritmos recientes.
+
+---
+
+## Fase 1: Descubrimiento y CBOM (Cryptographic Bill of Materials)
+
+No es posible migrar lo que no está inventariado. Antes de tocar un balanceador o una autoridad certificadora, el equipo de seguridad debe construir un **CBOM (*Cryptographic Bill of Materials*)** en formato CycloneDX que mapee certificados, algoritmos TLS, claves SSH, almacenes HSM y librerías criptográficas en uso.
+
+### Auditoría rápida de endpoints TLS y soporte PQC con OpenSSL 3.5+
+
+Puedes validar de inmediato si tus balanceadores, proxies inversos o APIs negocian intercambio híbrido \`X25519MLKEM768\` sobre TLS 1.3:
+
+\`\`\`bash
+# Verificar si OpenSSL local soporta grupos híbridos post-cuánticos
+openssl list -kem-algorithms | grep -iE "MLKEM|X25519MLKEM768"
+
+# Probar negociación TLS 1.3 híbrida PQC contra un servidor perimetral
+openssl s_client -connect opsec.antarcticlab.dev:443 \\
+  -tls1_3 -groups X25519MLKEM768:X25519 -brief </dev/null 2>&1 | \\
+  grep -iE "Protocol|Ciphersuite|Server Temp Key|Peer signature"
+\`\`\`
+
+Si el campo \`Server Temp Key\` devuelve \`X25519MLKEM768\`, la confidencialidad en tránsito frente a ataques HNDL ya está activa en ese endpoint.
+
+### Generación de inventario criptográfico automatizado en servidores Linux
+
+Para auditar claves expuestas, certificados y algoritmos heredados en tu flota como parte de tu [hardening de servidores Linux y Cloud](/blog/hardening-servidores-linux-cloud-checklist-seguridad):
+
+\`\`\`bash
+# Detectar certificados locales con RSA < 3072 bits o firmas SHA-1 obsoletas
+find /etc/ssl /etc/nginx /etc/letsencrypt -type f \\( -name "*.pem" -o -name "*.crt" \\) 2>/dev/null | \\
+while read -r cert; do
+  info=$(openssl x509 -in "$cert" -noout -subject -text 2>/dev/null | grep -E "Public-Key:|Signature Algorithm:" | head -n 2 | tr '\\n' ' ')
+  [ -n "$info" ] && printf "%-50s %s\\n" "$cert" "$info"
+done
+
+# Generar CBOM de repositorios y artefactos con cbomkit / Syft (CycloneDX 1.6)
+syft dir:. -o cyclonedx-json=cbom-crypto-inventory.json
+\`\`\`
+
+---
+
+## Fase 2: Hardening Post-Cuántico en TLS 1.3 (Nginx) y OpenSSH
+
+La prioridad táctica en 2026 es **proteger primero el intercambio de claves** (confidencialidad inmediata contra HNDL) en el perímetro HTTP/TLS y en el plano de administración SSH, dejando la sustitución completa de certificados X.509 hacia \`ML-DSA\` para una segunda fase controlada por compatibilidad de clientes.
+
+### Configuración de Nginx con TLS 1.3 híbrido (\`X25519MLKEM768\`)
+
+En Nginx compilado contra OpenSSL 3.5+ o BoringSSL, habilita \`X25519MLKEM768\` como primer grupo preferido en \`ssl_ecdh_curve\`, manteniendo \`X25519\` y \`secp384r1\` únicamente como *fallback* para clientes legados:
+
+\`\`\`nginx
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name api.antarcticlab.dev;
+
+    # Solo TLS 1.3 para garantizar Perfect Forward Secrecy y soporte KEM híbrido
+    ssl_protocols TLSv1.3;
+    ssl_ecdh_curve X25519MLKEM768:X25519:secp384r1;
+    ssl_prefer_server_ciphers off;
+
+    # Certificados actuales (ECDSA P-384 recomendado durante la transición a ML-DSA)
+    ssl_certificate     /etc/letsencrypt/live/api.antarcticlab.dev/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/api.antarcticlab.dev/privkey.pem;
+
+    # Cabeceras de transporte estricto
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+}
+\`\`\`
+
+> **Nota operativa sobre MTU y firewalls DPI:** El *ClientHello* de TLS 1.3 con \`X25519MLKEM768\` supera los 1.200 bytes (clave pública ML-KEM-768 de 1.184 bytes), lo que suele fragmentarlo en dos paquetes TCP. Antes de activar PQC globalmente, verifica que tus firewalls de inspección profunda, balanceadores antiguos y sensores de red (como Zeek/Suricata empleados en [Threat Hunting con JA4+](/blog/threat-hunting-infraestructura-c2-ja4-beaconing-suricata-sigma-2026)) no descarten handshakes multi-paquete ni generen falsos positivos.
+
+### Endurecimiento de OpenSSH 9.9+/10.0 con \`mlkem768x25519-sha256\`
+
+OpenSSH incorpora de forma nativa el intercambio híbrido estandarizado **\`mlkem768x25519-sha256\`** (reemplazando al anterior \`sntrup761x25519-sha512\`). Fuerza su prioridad en \`/etc/ssh/sshd_config.d/99-pqc-hardening.conf\`:
+
+\`\`\`text
+# /etc/ssh/sshd_config.d/99-pqc-hardening.conf
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com,curve25519-sha256
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
+HostKeyAlgorithms ssh-ed25519
+PubkeyAcceptedAlgorithms sk-ssh-ed25519@openssh.com,ssh-ed25519
+\`\`\`
+
+Verifica la negociación real desde el cliente con depuración verbal:
+
+\`\`\`bash
+# Comprobar que la sesión SSH negocia efectivamente el KEX híbrido ML-KEM
+ssh -vv -o KexAlgorithms=mlkem768x25519-sha256 admin@bastion.antarcticlab.dev exit 2>&1 | \\
+  grep -i "kex: algorithm:"
+\`\`\`
+
+---
+
+## Fase 3: Preparación para ML-DSA, Criptoagilidad y Riesgos de Implementación
+
+Una vez blindado el intercambio de claves en tránsito, la transición a firmas post-cuánticas (**ML-DSA** y **SLH-DSA**) introduce retos de ingeniería que requieren planificación:
+
+1. **Tamaño de certificados y cadenas PKI:** Las claves públicas y firmas de \`ML-DSA-65\` son varios kilobytes más grandes que ECDSA P-256. Esto impacta en latencia de handshake, protocolos UDP con límites estrictos (DNSSEC, QUIC, DTLS, IKEv2) y dispositivos embebidos o IoT con memoria limitada.
+2. **HSMs y KMS en la nube:** Verifica la hoja de ruta de firmware de tus HSM físicos y proveedores KMS (AWS KMS, Cloud KMS, Azure Key Vault) para generación y custodia de claves \`ML-DSA\` y \`ML-KEM\` con soporte PKCS#11 v3.2.
+3. **Ataques de canal lateral (*Side-Channel*):** Las implementaciones tempranas de algoritmos basados en retículos son sensibles a filtraciones por tiempo de ejecución (*timing attacks*) y consumo eléctrico. Utiliza exclusivamente librerías auditadas en tiempo constante (OpenSSL 3.5+, BoringSSL, liboqs actualizada) y evita implementaciones artesanales.
+
+---
+
+## Checklist Técnico de Migración Post-Cuántica (2026)
+
+Aplica esta hoja de ruta incremental para eliminar la exposición HNDL sin interrumpir operaciones críticas:
+
+- [ ] **Inventario CBOM completo:** Catalogación de todos los certificados, claves SSH, VPNs (IPsec/WireGuard con PSK), APIs y datos clasificados con requisito de confidencialidad > 5 años.
+- [ ] **TLS 1.3 híbrido en el perímetro:** Activación de \`X25519MLKEM768\` en CDNs, balanceadores y servidores Nginx/Envoy, validando la ausencia de bloqueos por fragmentación de *ClientHello* en firewalls DPI.
+- [ ] **Hardening PQC en OpenSSH:** Despliegue de \`mlkem768x25519-sha256\` en bastiones y servidores críticos combinado con autenticación resistente al phishing (FIDO2 \`sk-ssh-ed25519\`).
+- [ ] **Cifrado simétrico y hashes reforzados:** Estandarización obligatoria en **AES-256-GCM / ChaCha20-Poly1305** y **SHA-384 / SHA-512** (resistentes frente a la reducción cuadrática del algoritmo de Grover).
+- [ ] **Protección de VPNs y túneles site-to-site:** Activación de RFC 9370 (intercambios intermedios múltiples con ML-KEM en IKEv2) o claves precompartidas simétricas de 256 bits en WireGuard (\`PresharedKey\`).
+- [ ] **Plan de criptoagilidad y PKI:** Automatización del ciclo de vida de certificados (ACME) para reducir su vigencia y pruebas en preproducción con certificados híbridos o \`ML-DSA\` en autoridades internas.
+
+La transición a la criptografía post-cuántica en 2026 no consiste en reemplazar toda la infraestructura de golpe, sino en neutralizar hoy mismo el riesgo irreversible de *Harvest Now, Decrypt Later* mediante intercambios híbridos \`X25519MLKEM768\` y construir una arquitectura criptoágil capaz de evolucionar sin fricción.`
+  },
+  {
     slug: "threat-hunting-infraestructura-c2-ja4-beaconing-suricata-sigma-2026",
     title: "Threat Hunting de Infraestructura C2 en 2026: Fingerprinting JA4+, Análisis de Beaconing y Detección con Zeek, Suricata y Sigma",
     seoTitle: "Threat Hunting C2 en 2026: JA4+, Beaconing y Suricata",
